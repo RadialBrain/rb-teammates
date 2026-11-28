@@ -8,6 +8,7 @@ import type {
 } from "@rakazo/contracts";
 import { BOT_NAME_MAX_LENGTH, isBuiltinToolName, resolveBotAvatarSet } from "@rakazo/contracts";
 import { botModelState, modelOptionKey } from "@rakazo/core";
+import { localizeModelEntry } from "@rakazo/i18n/model-provider";
 import {
   Button,
   DropdownMenu,
@@ -22,6 +23,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, MoreHorizontal, Plus, X } from 
 import type { ComponentProps, ReactNode } from "react";
 import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { BotEmailAddressField } from "../../../components/BotEmailAddressField";
+import { ComputerHomeVersions } from "../../../components/computers/ComputerHomeVersions";
 import { ErrorBoundary, SectionLoadFailed } from "../../../components/ErrorBoundary";
 import { PagesList } from "../../../components/pages/PagesList";
 import { botProfilePatch } from "../../../lib/bots/bot-profile-patch";
@@ -86,7 +88,6 @@ export function BotSettings({
   onClose?: () => void;
   computer?: ReactNode;
   routines?: Omit<ComponentProps<typeof RoutineList>, "preview">;
-  /** Space Invite guests may view settings but not change them. */
   canManageBots?: boolean;
   focusModel?: number;
   onSave: (patch: {
@@ -280,11 +281,18 @@ export function BotSettings({
 
   const {
     selectedModel,
-    selectedModelKey,
+    shownKey,
     choices: modelChoices,
     thinkingLevels: thinkingOptions,
     defaultThinkingLevel,
-  } = botModelState({ credentials, catalog, me, modelKey, spaceDefaultLabel: t`Space default` });
+    savedModelKey,
+    savedThinkingLevel,
+  } = botModelState({
+    credentials,
+    catalog: catalog.map(localizeModelEntry),
+    me,
+    modelKey,
+  });
 
   async function executeSave(
     patchOverrides?: {
@@ -461,7 +469,6 @@ export function BotSettings({
     dailyCheckIns?: boolean;
     disabledBuiltinTools?: string[];
   }) {
-    if (!canManageBots) return;
     // Serialize full-object auto-saves so an older in-flight request cannot
     // finish after a newer one and clobber fields. Always call through a ref so
     // queued work reads the latest field values, not a stale render closure.
@@ -491,14 +498,8 @@ export function BotSettings({
   const email = useQuery(queries.bots.emailAddress.queryOptions({ input: { botId: bot.id } })).data;
   const routineCount = routines?.routines.length ?? 0;
   const headerButtons = (
-    <Button
-      variant="ghost"
-      size="icon-sm"
-      className="text-muted-foreground"
-      aria-label={t`Close panel`}
-      onClick={onClose}
-    >
-      <X size={16} strokeWidth={1.8} />
+    <Button variant="floating" size="icon" aria-label={t`Close panel`} onClick={onClose}>
+      <X className="size-4.5" strokeWidth={1.75} />
     </Button>
   );
 
@@ -507,13 +508,12 @@ export function BotSettings({
       {view !== "settings" ? (
         <div className="mb-4 flex items-center justify-between">
           <Button
-            variant="ghost"
-            size="icon-sm"
-            className="text-muted-foreground"
+            variant="floating"
+            size="icon"
             aria-label={t`Back`}
             onClick={() => onViewChange?.("settings")}
           >
-            <ChevronLeft className="rtl:rotate-180" />
+            <ChevronLeft className="size-4.5 rtl:rotate-180" strokeWidth={1.75} />
           </Button>
           <div className="text-body-lg font-medium text-foreground">
             {view === "routines" ? <Trans>Routines</Trans> : <Trans>Pages</Trans>}
@@ -525,19 +525,12 @@ export function BotSettings({
       {view === "pages" ? <PagesList botId={bot.id} /> : null}
       {/* Stays mounted so drafts and the open sections survive a visit to a whole list. */}
       <div hidden={view !== "settings"}>
-        <div className="mb-4 flex items-center justify-end gap-1">
+        <div className="mb-4 flex items-center justify-end gap-2">
           <DropdownMenu>
             <DropdownMenuTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="text-muted-foreground"
-                  aria-label={t`More actions`}
-                />
-              }
+              render={<Button variant="floating" size="icon" aria-label={t`More actions`} />}
             >
-              <MoreHorizontal size={16} strokeWidth={1.8} />
+              <MoreHorizontal className="size-4.5" strokeWidth={1.75} />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
               {email && !email.address && !claimingEmail ? (
@@ -571,7 +564,6 @@ export function BotSettings({
               status={bot.status}
               size={76}
               avatarSet={avatarSet}
-              disabled={!canManageBots}
               onChange={(newColor, nextAvatarSet) => {
                 setColor(newColor);
                 if (nextAvatarSet !== undefined) setAvatarSet(nextAvatarSet);
@@ -588,7 +580,6 @@ export function BotSettings({
             value={name}
             maxLength={BOT_NAME_MAX_LENGTH}
             className="text-heading2 font-semibold"
-            readOnly={!canManageBots}
             onCommit={(value) => {
               if (!value.trim()) return;
               setName(value.trim());
@@ -626,7 +617,7 @@ export function BotSettings({
                 )
               }
               action={
-                canManageBots && routineCount > 0 ? (
+                routineCount > 0 ? (
                   <Button
                     variant="ghost"
                     size="icon-xs"
@@ -672,25 +663,23 @@ export function BotSettings({
                 ids={ids}
                 containerRef={modelRef}
                 choices={modelChoices}
-                value={selectedModelKey}
+                value={shownKey}
                 onModelChange={(key) => {
                   if (!canManageBots) return;
-                  setModelKey(key);
+                  setModelKey(savedModelKey(key));
                   setThinkingLevel("");
                 }}
                 thinkingOptions={thinkingOptions}
-                thinkingLevel={thinkingLevel}
-                defaultThinkingLevel={defaultThinkingLevel}
+                thinkingLevel={(thinkingLevel || defaultThinkingLevel) as ThinkingLevel}
                 onThinkingLevelChange={(level) => {
                   if (!canManageBots) return;
-                  setThinkingLevel(level);
+                  setThinkingLevel(savedThinkingLevel(level as ThinkingLevel) ?? "");
                 }}
               />
               <SwitchRow
                 id={`${ids}-notify-finish`}
                 label={<Trans>Notifications</Trans>}
                 checked={notifyOnFinish}
-                disabled={!canManageBots}
                 onChange={(checked) => {
                   setNotifyOnFinish(checked);
                   void enqueueSave({ notifyOnFinish: checked });
@@ -700,15 +689,16 @@ export function BotSettings({
                 id={`${ids}-own-computer`}
                 label={<Trans>Own computer</Trans>}
                 checked={computerMode === "dedicated"}
-                disabled={saving || !canManageBots}
+                disabled={saving}
                 onChange={(checked) => setComputerMode(checked ? "dedicated" : "team")}
               />
+              {/* Read only once the settings are open: listing versions reads object storage. */}
+              {settingsOpen ? <ComputerHomeVersions botId={bot.id} /> : null}
               {changed.readAloud ? (
                 <SwitchRow
                   id={`${ids}-auto-speak`}
                   label={<Trans>Read replies aloud</Trans>}
                   checked={autoSpeak}
-                  disabled={!canManageBots}
                   onChange={setAutoSpeak}
                 />
               ) : null}
@@ -717,10 +707,7 @@ export function BotSettings({
                   ids={ids}
                   voices={voices}
                   voiceId={voiceId}
-                  onVoiceIdChange={(next) => {
-                    if (!canManageBots) return;
-                    setVoiceId(next);
-                  }}
+                  onVoiceIdChange={setVoiceId}
                 />
               ) : null}
               {changed.dailyCheckIns ? (
@@ -728,7 +715,7 @@ export function BotSettings({
                   id={`${ids}-daily-check-ins`}
                   label={<Trans>Daily check-ins on unfinished work</Trans>}
                   checked={dailyCheckIns}
-                  disabled={saving || !canManageBots}
+                  disabled={saving}
                   onChange={(checked) => {
                     setDailyCheckIns(checked);
                     void enqueueSave({ dailyCheckIns: checked });
@@ -740,7 +727,7 @@ export function BotSettings({
                   id={`${ids}-cross-space`}
                   label={<Trans>Allow cross-space bot communication</Trans>}
                   checked={crossSpaceCommunication}
-                  disabled={saving || !canManageBots}
+                  disabled={saving}
                   onChange={(checked) => {
                     setCrossSpaceCommunication(checked);
                     void enqueueSave({ crossSpaceCommunication: checked });
@@ -752,7 +739,7 @@ export function BotSettings({
                   id={`${ids}-fleet-management`}
                   label={<Trans>Manage other bots</Trans>}
                   checked={fleetManagement}
-                  disabled={saving || !canManageBots}
+                  disabled={saving}
                   onChange={(checked) => {
                     setFleetManagement(checked);
                     void enqueueSave({ fleetManagement: checked });
@@ -769,13 +756,10 @@ export function BotSettings({
             <DescriptionGroup
               ids={ids}
               description={description}
-              onDescriptionChange={(next) => {
-                if (!canManageBots) return;
-                setDescription(next);
-              }}
+              onDescriptionChange={setDescription}
               onCommit={() => void enqueueSave()}
             />
-            {changed.tools && canManageBots ? (
+            {changed.tools ? (
               <ToolsGroup
                 ids={ids}
                 disabledBuiltinTools={disabledBuiltinTools}
@@ -808,7 +792,6 @@ function InlineProfileField({
   value,
   maxLength,
   className,
-  readOnly = false,
   onCommit,
 }: {
   label: string;
@@ -816,7 +799,6 @@ function InlineProfileField({
   value: string;
   maxLength: number;
   className: string;
-  readOnly?: boolean;
   onCommit: (value: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -826,13 +808,6 @@ function InlineProfileField({
     if (cancelled.current) return;
     setEditing(false);
     if (draft.trim() !== value.trim()) onCommit(draft);
-  }
-  if (readOnly) {
-    return (
-      <span className={`min-w-0 max-w-full break-words px-2 ${className}`} aria-label={label}>
-        {value}
-      </span>
-    );
   }
   return editing ? (
     <Input

@@ -2,10 +2,11 @@ import type { SemanticMemoryProvider } from "@rakazo/adapter-kit";
 import { hasLab, resolveLabs } from "@rakazo/contracts";
 import { BACKGROUND_HELPER_TRIGGER, isMessagingChannelRun, messagingChannelId } from "@rakazo/core";
 import {
+  connectionIn,
   effectiveMemoryScope,
   expireRunToolQuestions,
   loadRunHistoryMessages,
-  loadRunTurnCheckpoint,
+  loadRunTurnState,
   readMessageBlocks,
   teamChatRunFromOwner,
 } from "@rakazo/db";
@@ -26,13 +27,19 @@ import {
 } from "../../integrations/connection-context.js";
 import { loadBotMessageContext } from "../../messaging/bot-messages.js";
 import { resolveMemberMainModel } from "../../models/model-roles.js";
-import { findConnectedModelCredential, runModelChoice } from "../../models/model-selection.js";
 import { runModelCredentialScope } from "../turn/run-model.js";
+import {
+  findConnectedModelCredential,
+  runModelChoice,
+  UNKNOWN_PROVIDER_MODEL,
+} from "../../models/model-selection.js";
 import { loadPurchaseRedactions } from "../../payments/purchase-service.js";
 import {
   mergeConnectedPlugins,
   needsLivePluginSync,
+  personalComposioConnections,
 } from "../../providers/integration/composio/composio-connector.js";
+import { routineRunUsesOwnerComputer } from "../../routines/routine-owner-computer.js";
 import { LEGACY_HISTORY_WINDOW_SIZE } from "../../runtime/context/history-compaction.js";
 import { restoreComputerModels } from "../../runtime/pi/tools/pi-runtime-computer-mode.js";
 import {
@@ -43,7 +50,12 @@ import {
 } from "../../secrets/bot-secrets.js";
 import { listAgentSkillRecords } from "../../tools/skill-tools.js";
 import type { RunExecutorServices, RunHold } from "../lifecycle/run-attempt.js";
-import { isDelegatedRun, loadRunOrigin } from "../lifecycle/run-origin.js";
+import { PausedTurnModelUnlistedError } from "../lifecycle/run-lifecycle.js";
+import {
+  isDelegatedRun,
+  loadRunOrigin,
+  RunOriginUnauthorizedError,
+} from "../lifecycle/run-origin.js";
 import { runReplaysToolHistory } from "../turn/tool-step-calls.js";
 import { restoreTurnCheckpoint } from "../turn/turn-checkpoint.js";
 import type { HistoryReach } from "./run-instructions.prompt.js";
@@ -53,13 +65,14 @@ export async function loadSavedTurn(services: RunExecutorServices, hold: RunHold
   const { deps, run, secrets: runSecrets } = hold;
   // A saved computer turn owns both identities. Resolve them before consulting
   // today's main selection, whose connection may have changed while paused.
-  let turnCheckpoint: string | undefined;
+  let saved: Awaited<ReturnType<typeof loadRunTurnState>> | undefined;
   let checkpointLoadError: Error | undefined;
   try {
-    turnCheckpoint = await loadRunTurnCheckpoint(deps.prisma, run);
+    saved = await loadRunTurnState(deps.prisma, run);
   } catch (error) {
     checkpointLoadError = error instanceof Error ? error : new Error("Unsupported turn checkpoint");
   }
+  const turnCheckpoint = saved?.turnCheckpoint;
   const storedTurnCheckpoint = Boolean(turnCheckpoint);
   const resolveCheckpointModel = (
     provider: string,
@@ -94,13 +107,20 @@ export async function loadSavedTurn(services: RunExecutorServices, hold: RunHold
         savedComputerMode,
       );
     } catch (error) {
+      const unlisted = error instanceof Error && error.message === UNKNOWN_PROVIDER_MODEL;
       // A paused turn whose model or account is gone cannot resume; retrying will not help.
-      if (!isLostPinnedModel(error)) throw error;
-      pinnedComputerFailure = PINNED_COMPUTER_MODEL_LOST_RUN_ERROR;
+      if (isLostPinnedModel(error))
+        pinnedComputerFailure = unlisted
+          ? new PausedTurnModelUnlistedError().message
+          : PINNED_COMPUTER_MODEL_LOST_RUN_ERROR;
+      // A failed catalog read reports this too, so setup tries again before giving up.
+      else if (unlisted) throw new PausedTurnModelUnlistedError();
+      else throw error;
     }
   }
   return {
     turnCheckpoint,
+    introEffects: saved?.introEffects ?? [],
     checkpointLoadError,
     storedTurnCheckpoint,
     resolveCheckpointModel,
@@ -143,7 +163,7 @@ export async function loadRunRecords(
   const { pinnedComputerModels } = parts.saved;
   const origin = await loadRunOrigin(deps.prisma, run);
   if (isDelegatedRun(run.trigger) && run.delegatedFromRunId && !origin)
-    throw new Error("The originating conversation no longer authorizes this task.");
+    throw new RunOriginUnauthorizedError();
   const conversationRun = origin ?? run;
   const messagingSource =
     conversationRun.trigger === "messaging" && conversationRun.sourceMessageId
@@ -163,7 +183,9 @@ export async function loadRunRecords(
   // so the run reads only the message that woke it and gets no history tools.
   const unknownChannelSourceId =
     messagingChannelRun && !channelId ? messagingSource?.id : undefined;
-  const historyReach = runHistoryReach(run);
+  // A routine the owner let use their computer reads only its own prompt.
+  const ownerComputerRoutine = await routineRunUsesOwnerComputer(deps.prisma, run);
+  const historyReach = ownerComputerRoutine ? "none" : runHistoryReach(run);
   const modelCredentials = await runModelCredentialScope(deps.prisma, run);
   const modelCredentialScope = {
     userId: modelCredentials.userId,
@@ -210,7 +232,11 @@ export async function loadRunRecords(
     loadRunHistoryMessages(
       deps.prisma,
       run,
-      historyReach === "recent" ? ROUTINE_RECENT_MESSAGES : LEGACY_HISTORY_WINDOW_SIZE,
+      ownerComputerRoutine
+        ? 0
+        : historyReach === "recent"
+          ? ROUTINE_RECENT_MESSAGES
+          : LEGACY_HISTORY_WINDOW_SIZE,
       run.trigger === BACKGROUND_HELPER_TRIGGER
         ? undefined
         : channelId
@@ -230,9 +256,12 @@ export async function loadRunRecords(
       : Promise.resolve(undefined),
     deps.prisma.task.findUniqueOrThrow({ where: { id: run.taskId } }),
     deps.prisma.connection.findMany({
-      where: { userId: run.userId, spaceId: run.spaceId },
+      where: connectionIn(run),
+      // This order feeds the system prompt and must survive updates to the same rows.
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       select: {
         id: true,
+        organizationId: true,
         connectorId: true,
         provider: true,
         providerRef: true,
@@ -241,9 +270,7 @@ export async function loadRunRecords(
         updatedAt: true,
       },
     }),
-    pinnedComputerModels
-      ? Promise.resolve(null)
-      : resolveMemberMainModel(deps, modelCredentialScope),
+    pinnedComputerModels ? Promise.resolve(null) : resolveMemberMainModel(deps, modelCredentialScope),
     deps.prisma.deploymentSettings.findUnique({
       where: { id: "default" },
     }),
@@ -313,13 +340,14 @@ export async function loadRunRecords(
       ? await findConnectedModelCredential(
           deps.prisma,
           deps.secretStore,
-          modelCredentialScope,
+          run,
           modelChoice.modelProvider,
           modelChoice.modelId,
         )
       : null;
   return {
     historyReach,
+    ownerComputerRoutine,
     origin,
     conversationRun,
     conversationThread,
@@ -365,9 +393,7 @@ export async function connectRun(
   const onShutdown = () => runAbortController?.abort(deps.shutdownSignal?.reason);
   deps.shutdownSignal?.addEventListener("abort", onShutdown);
   hold.detachShutdown = () => deps.shutdownSignal?.removeEventListener("abort", onShutdown);
-  const composioRows = storedConnections.filter(
-    (connection) => connection.connectorId === "composio",
-  );
+  const composioRows = personalComposioConnections(storedConnections);
   let liveSlugs: string[] = [];
   if (needsLivePluginSync(composioRows)) {
     const listing = await loadLivePlugins(deps.listConnectedPlugins, run.userId);
